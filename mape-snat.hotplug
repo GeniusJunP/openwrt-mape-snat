@@ -1,0 +1,100 @@
+#!/bin/sh
+
+NFT_FILE=/var/run/mape-snat.nft
+
+# The kernel picks a random seed for jhash when none is given, so every fw4
+# reload would move existing UDP flows to a different port set.
+JHASH_SEED=0x4d415045
+
+log_info() {
+	logger -t mape-snat -p daemon.info "$*"
+}
+
+log_err() {
+	logger -t mape-snat -p daemon.err "$*"
+}
+
+case "$ACTION" in
+ifup|ifupdate|ifdown) ;;
+*) exit 0 ;;
+esac
+
+[ "$(uci -q get "network.$INTERFACE.proto")" = map ] || exit 0
+
+if [ "$ACTION" = ifdown ]; then
+	rm -f "$NFT_FILE"
+	exit 0
+fi
+
+if ! status=$(ubus call "network.interface.$INTERFACE" status 2>&1); then
+	log_err "ubus call network.interface.$INTERFACE status failed: $status"
+	rm -f "$NFT_FILE"
+	exit 1
+fi
+
+snat='@.data.firewall[@.type="nat" && @.target="SNAT"]'
+snat_udp='@.data.firewall[@.type="nat" && @.target="SNAT" && @.proto="udp" && @.snat_port]'
+
+if [ -z "$(jsonfilter -s "$status" -e "$snat")" ]; then
+	log_err "$INTERFACE: no SNAT entry in data.firewall"
+	rm -f "$NFT_FILE"
+	exit 1
+fi
+
+ranges=$(jsonfilter -s "$status" -e "$snat_udp.snat_port")
+if [ -z "$ranges" ]; then
+	log_info "$INTERFACE: SNAT entries have no port set, leaving SNAT to fw4"
+	rm -f "$NFT_FILE"
+	exit 0
+fi
+
+ipaddr=$(jsonfilter -s "$status" -e "$snat_udp.snat_ip" | head -n 1)
+device=$(jsonfilter -s "$status" -e '@.l3_device')
+
+tmp=$(mktemp "$NFT_FILE.XXXXXX") || {
+	log_err "mktemp for $NFT_FILE failed"
+	rm -f "$NFT_FILE"
+	exit 1
+}
+
+n=0
+vmap=
+{
+	for range in $ranges; do
+		# The port range of snat needs an l4proto match in the same rule;
+		# the match in mape_srcnat does not carry over through goto.
+		printf 'chain mape_set%d {\n' "$n"
+		printf '\tmeta l4proto { icmp, tcp, udp } snat ip to %s:%s\n' "$ipaddr" "$range"
+		printf '}\n'
+		vmap="$vmap${vmap:+, }$n : goto mape_set$n"
+		n=$((n + 1))
+	done
+
+	# Netfilter uses only the first NAT binding of a connection, so running
+	# before fw4's srcnat chain overrides the SNAT rules rendered by fw4.
+	printf 'chain mape_srcnat {\n'
+	printf '\ttype nat hook postrouting priority srcnat - 1; policy accept;\n'
+	# Hashing the source address and port keeps a UDP socket in one port set,
+	# where the kernel reuses its existing mapping for new destinations.
+	printf '\toifname "%s" meta nfproto ipv4 meta l4proto udp jhash ip saddr . udp sport mod %d seed %s vmap { %s }\n' \
+		"$device" "$n" "$JHASH_SEED" "$vmap"
+	printf '\toifname "%s" meta nfproto ipv4 meta l4proto { tcp, icmp } numgen inc mod %d vmap { %s }\n' \
+		"$device" "$n" "$vmap"
+	printf '}\n'
+} > "$tmp"
+
+# fw4 loads its whole ruleset in one transaction, so a broken include would
+# leave the router without any firewall rules.
+if ! err=$(nft -c -f - 2>&1 <<EOF
+table inet mape_snat_check {
+	include "$tmp"
+}
+EOF
+); then
+	log_err "$INTERFACE: generated rules failed nft check: $err"
+	rm -f "$tmp" "$NFT_FILE"
+	exit 1
+fi
+
+mv "$tmp" "$NFT_FILE"
+log_info "$INTERFACE: SNAT over $n port sets of $ipaddr on $device"
